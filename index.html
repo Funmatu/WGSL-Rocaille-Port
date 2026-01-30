@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WGSL Rocaille Port</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #error-msg {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: #ff5555; text-align: center; display: none; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="error-msg">WebGPU is not supported in this browser.</div>
+<canvas id="canvas"></canvas>
+<script type="module">
+async function init() {
+  if (!navigator.gpu) {
+    document.getElementById('error-msg').style.display = 'block';
+    return;
+  }
+  
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("No adapter found");
+    
+    const device = await adapter.requestDevice();
+    const canvas = document.getElementById("canvas");
+    const context = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    
+    context.configure({ device, format, alphaMode: 'premultiplied' });
+
+    // Rocaille Shader Logic
+    const shaderCode = `
+      struct Uniforms { resolution: vec2f, time: f32 };
+      @group(0) @binding(0) var<uniform> params: Uniforms;
+      
+      @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+        var p = array<vec2f,3>(vec2f(-1.,-1.), vec2f(3.,-1.), vec2f(-1.,3.));
+        return vec4f(p[vi], 0., 1.);
+      }
+      
+      @fragment fn fs(@builtin(position) c: vec4f) -> @location(0) vec4f {
+        let r = params.resolution;
+        let t = params.time;
+        // Normalize coordinates
+        var p = (c.xy * 2. - r) / r.y / 0.3;
+        var o = vec4f(0.);
+        
+        // Iterative accumulation
+        for(var i=0.; i<10.; i+=1.) {
+          var v = p;
+          var f = 0.;
+          for(var j=0; j<9; j++) {
+            f += 1.;
+            v += sin(vec2f(v.y, v.x) * f + i + t) / f;
+          }
+          o += (cos(i + vec4f(0.,1.,2.,3.)) + 1.) / 6. / length(v);
+        }
+        return vec4f(tanh(o.rgb * o.rgb), 1.);
+      }
+    `;
+
+    const module = device.createShaderModule({ code: shaderCode });
+    
+    const pipeline = device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module, entryPoint: "vs" },
+      fragment: { module, entryPoint: "fs", targets: [{ format }] },
+      primitive: { topology: "triangle-list" }
+    });
+
+    // Buffer setup: vec2f(8 bytes) + f32(4 bytes) = 12 bytes needed.
+    // Uniform buffers must often be aligned to 16 bytes.
+    const uniformBufferSize = 16; 
+    const uniformBuffer = device.createBuffer({
+      size: uniformBufferSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+    });
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: uniformBuffer } }]
+    });
+
+    function frame(time) {
+      // time passed in milliseconds, convert to seconds
+      const t = time * 0.001;
+      
+      // Update canvas size if window resizes
+      const w = canvas.width = window.innerWidth;
+      const h = canvas.height = window.innerHeight;
+      
+      // Update Uniforms: resolution (w, h) and time (t)
+      // Alignment: vec2f is 8-byte aligned (offset 0), f32 is 4-byte aligned (offset 8)
+      const uniforms = new Float32Array([w, h, t]);
+      device.queue.writeBuffer(uniformBuffer, 0, uniforms);
+
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ 
+          view: context.getCurrentTexture().createView(), 
+          loadOp: "clear", 
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          storeOp: "store" 
+        }]
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+      
+      device.queue.submit([enc.finish()]);
+      requestAnimationFrame(frame);
+    }
+    
+    requestAnimationFrame(frame);
+    
+  } catch (e) {
+    console.error(e);
+    const msg = document.getElementById('error-msg');
+    msg.textContent = "WebGPU init failed: " + e.message;
+    msg.style.display = 'block';
+  }
+}
+init();
+</script>
+</body>
+</html>
